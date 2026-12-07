@@ -155,15 +155,30 @@ class InputAccessibilityService : AccessibilityService() {
             val now = SystemClock.elapsedRealtime()
             if (now - usageCacheAt < USAGE_CACHE_MS) return usageCachePackage
             val context = instance ?: appContext ?: return null
+            if (!hasUsageAccess(context)) {
+                usageCacheAt = now
+                usageCachePackage = null
+                return null
+            }
             val manager = context.getSystemService(android.app.usage.UsageStatsManager::class.java)
                 ?: return null
             val end = System.currentTimeMillis()
-            val events = manager.queryEvents(end - USAGE_LOOKBACK_MS, end) ?: return null
+            val events = try {
+                manager.queryEvents(end - USAGE_LOOKBACK_MS, end)
+            } catch (_: SecurityException) {
+                null
+            } ?: return null
+            val foregroundEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED
+            } else {
+                @Suppress("DEPRECATION")
+                android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND
+            }
             val event = android.app.usage.UsageEvents.Event()
             var last: String? = null
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
-                if (event.eventType != android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND) continue
+                if (event.eventType != foregroundEvent) continue
                 val pkg = event.packageName ?: continue
                 if (pkg == context.packageName || pkg in TRANSIENT_PACKAGES) continue
                 last = pkg
@@ -171,6 +186,42 @@ class InputAccessibilityService : AccessibilityService() {
             usageCacheAt = now
             usageCachePackage = last
             return last
+        }
+
+        fun hasUsageAccess(context: Context): Boolean {
+            val appOps = context.getSystemService(android.app.AppOpsManager::class.java) ?: return false
+            val uid = android.os.Process.myUid()
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    uid,
+                    context.packageName,
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    uid,
+                    context.packageName,
+                )
+            }
+            return mode == android.app.AppOpsManager.MODE_ALLOWED
+        }
+
+        fun openUsageAccessSettings(context: Context) {
+            val withPackage = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                data = Uri.parse("package:${context.packageName}")
+            }
+            try {
+                context.startActivity(withPackage)
+            } catch (_: android.content.ActivityNotFoundException) {
+                context.startActivity(
+                    Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    },
+                )
+            }
         }
 
         fun isEnabledInSettings(context: Context): Boolean {

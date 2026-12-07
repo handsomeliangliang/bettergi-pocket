@@ -60,7 +60,23 @@ class TriggerForegroundService : Service() {
     private var requestingCapturePermission = false
 
     @Volatile
+    private var captureActivityStarted = false
+
+    @Volatile
     private var shutDown = false
+
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private val captureLaunchTimeout = Runnable {
+        if (requestingCapturePermission && !captureActivityStarted && !captureController.isRunning()) {
+            requestingCapturePermission = false
+            settingsRepository.setScreenShareEnabled(false)
+            Toast.makeText(
+                applicationContext,
+                "无法后台弹出屏幕共享授权，请在应用权限中开启「后台弹出界面」后重试",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
 
     private val settingsListener: (TriggerSettings) -> Unit = { settings ->
         if (settings.screenShareEnabled) {
@@ -225,8 +241,14 @@ class TriggerForegroundService : Service() {
                 shutdown()
                 stopSelf()
             }
+            ACTION_CAPTURE_STARTED -> {
+                captureActivityStarted = true
+                mainHandler.removeCallbacks(captureLaunchTimeout)
+            }
             ACTION_CAPTURE_RESULT -> {
+                mainHandler.removeCallbacks(captureLaunchTimeout)
                 requestingCapturePermission = false
+                captureActivityStarted = false
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
                 val resultData =
                     if (Build.VERSION.SDK_INT >= 33) {
@@ -261,7 +283,9 @@ class TriggerForegroundService : Service() {
             }
             ACTION_CAPTURE_DENIED -> {
                 Log.d(TAG, "capture denied")
+                mainHandler.removeCallbacks(captureLaunchTimeout)
                 requestingCapturePermission = false
+                captureActivityStarted = false
                 settingsRepository.setScreenShareEnabled(false)
             }
         }
@@ -279,6 +303,7 @@ class TriggerForegroundService : Service() {
     private fun shutdown() {
         if (shutDown) return
         shutDown = true
+        mainHandler.removeCallbacks(captureLaunchTimeout)
         InputAccessibilityService.cancelRecoverCheck()
         genshinLaunchMonitor.stop()
         if (::pathingController.isInitialized) {
@@ -292,7 +317,9 @@ class TriggerForegroundService : Service() {
     }
 
     private fun stopScreenShare() {
+        mainHandler.removeCallbacks(captureLaunchTimeout)
         requestingCapturePermission = false
+        captureActivityStarted = false
         if (::pathingController.isInitialized) {
             pathingController.stop()
         }
@@ -311,6 +338,9 @@ class TriggerForegroundService : Service() {
     private fun requestCapturePermission() {
         if (requestingCapturePermission) return
         requestingCapturePermission = true
+        captureActivityStarted = false
+        mainHandler.removeCallbacks(captureLaunchTimeout)
+        mainHandler.postDelayed(captureLaunchTimeout, CAPTURE_LAUNCH_TIMEOUT_MS)
         val intent = Intent(this, CapturePermissionActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(intent)
@@ -430,6 +460,7 @@ class TriggerForegroundService : Service() {
     companion object {
         const val ACTION_START = "com.bettergi.pocket.action.START"
         const val ACTION_STOP = "com.bettergi.pocket.action.STOP"
+        const val ACTION_CAPTURE_STARTED = "com.bettergi.pocket.action.CAPTURE_STARTED"
         const val ACTION_CAPTURE_RESULT = "com.bettergi.pocket.action.CAPTURE_RESULT"
         const val ACTION_CAPTURE_DENIED = "com.bettergi.pocket.action.CAPTURE_DENIED"
         const val ACTION_PATHING_ROUTE = "com.bettergi.pocket.action.PATHING_ROUTE"
@@ -450,5 +481,6 @@ class TriggerForegroundService : Service() {
 
         private const val NOTIFICATION_CHANNEL_ID = "bettergi_pocket_trigger"
         private const val NOTIFICATION_ID = 1001
+        private const val CAPTURE_LAUNCH_TIMEOUT_MS = 2000L
     }
 }

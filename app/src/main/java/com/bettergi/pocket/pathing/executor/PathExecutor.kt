@@ -129,7 +129,7 @@ class PathExecutor(
                                 }
                                 if (PathingRoutes.isTargetPoint(waypoint)) {
                                     moveCloseTo(waypoint)
-                                    pickup()
+                                    if (pointIndex == segment.lastIndex) pickup() else collectTargetPickup()
                                 }
                                 if (!waypoint.actionCode.isNullOrBlank() && !skipping) {
                                     afterMove(waypoint)
@@ -304,7 +304,15 @@ class PathExecutor(
                     continue
                 }
                 val diff = if (miniMap != null) rotate.rotateToApproach(target, miniMap) else 0f
-                if (nowMs() - started > 2_000L && frame >= 5) {
+                // 大角度偏差或接近目标点前偏航时立即停步对准，避免持续前推走成大弧线绕过采集物。
+                val sharpOffAngle = abs(diff) > 25f || (distance < 10 && abs(diff) > 12f)
+                if (sharpOffAngle && frame >= 2) {
+                    input.releasePad()
+                    waitUntilRotated(target, 5)
+                    offAngleFrames = 0
+                    offAngleSince = 0L
+                    input.holdForward()
+                } else if (nowMs() - started > 2_000L && frame >= 5) {
                     if (abs(diff) > 5f) {
                         offAngleFrames++
                         if (offAngleSince == 0L) offAngleSince = nowMs()
@@ -315,6 +323,8 @@ class PathExecutor(
                     if (offAngleFrames >= 3 && offAngleSince > 0L && nowMs() - offAngleSince > 2_000L) {
                         input.releasePad()
                         waitUntilRotated(target, 2)
+                        offAngleFrames = 0
+                        offAngleSince = 0L
                         input.holdForward()
                     }
                 }
@@ -409,7 +419,11 @@ class PathExecutor(
                 break
             }
             val position = sample(waypoint).point
-            if (Navigation.getDistance(waypoint.imageX, waypoint.imageY, position) < 2) {
+            val distance = Navigation.getDistance(waypoint.imageX, waypoint.imageY, position)
+            if (distance < 2) {
+                if (steps == 1 && distance > 0.5) {
+                    waitUntilRotated(Navigation.getTargetOrientation(waypoint.imageX, waypoint.imageY, position), 5)
+                }
                 log("已到达路径点")
                 break
             }
@@ -418,10 +432,19 @@ class PathExecutor(
             input.holdForward()
             runtime.delay(60)
             input.releasePad()
-            runtime.delay(20)
+            runtime.delay(80)
         }
         input.releasePad()
-        runtime.delay(1000)
+        runtime.delay(600)
+    }
+
+    /** 中间采集目标点短暂停留并连按拾取，避免仅点一次时错过延迟弹出的交互条。 */
+    private fun collectTargetPickup() {
+        runtime.delay(PathingSettings.END_PICKUP_SETTLE_MS)
+        repeat(3) {
+            pickup()
+            runtime.delay(PathingSettings.PICKUP_INTERVAL_MS)
+        }
     }
 
     private fun beforeMove(waypoint: WaypointForTrack) {

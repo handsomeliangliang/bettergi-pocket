@@ -299,4 +299,64 @@ class GestureReleaseInstrumentedTest {
         assertFalse(release.get(1, TimeUnit.SECONDS))
         assertFalse(h.release().get(1, TimeUnit.SECONDS))
     }
+
+    @Test
+    fun cancelledSingleLiftDoesNotPermanentlyLockComposer() {
+        val h = Harness()
+        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        h.finish()
+        onMain { assertTrue(h.composer.dragBegin(400, 400)) }
+        h.finish()
+        onMain { assertTrue(h.composer.dragEnd()) }
+        h.finish(cancel = true)
+        onMain {
+            val rebuilt = h.pending.single().gesture
+            assertEquals(1, rebuilt.strokeCount)
+            assertTrue(rebuilt.getStroke(0).willContinue())
+        }
+        h.finish()
+        onMain { assertTrue(h.composer.tap(300, 300, 50)) }
+        h.finish()
+        val release = h.release()
+        h.finish()
+        assertTrue(release.get(1, TimeUnit.SECONDS))
+        onMain { assertFalse(h.composer.hasHold()) }
+    }
+
+    @Test
+    fun repressedPadWhileQueuedLiftNotDispatchedContinuesExistingStroke() {
+        val h = Harness()
+        onMain { assertTrue(h.composer.padHold(100, 100)) }
+        h.finish()
+        onMain {
+            assertTrue(h.composer.tap(500, 500, 30))
+            assertTrue(h.composer.padRelease())
+            assertTrue(h.composer.padHold(200, 200))
+        }
+        h.finish()
+        onMain {
+            val continued = h.pending.single().gesture
+            assertEquals(1, continued.strokeCount)
+            assertEquals(0L, continued.getStroke(0).startTime)
+            assertTrue(continued.getStroke(0).willContinue())
+        }
+        h.finish()
+        val release = h.release()
+        h.finish()
+        assertTrue(release.get(1, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun rejectedButtonDownDoesNotLeavePhantomHold() {
+        val h = Harness()
+        onMain {
+            h.accept = false
+            assertFalse(h.composer.padHold(100, 100))
+            assertFalse(h.composer.hasHold())
+            h.accept = true
+            assertTrue(h.composer.tap(200, 200, 30))
+            assertEquals(1, h.pending.single().gesture.strokeCount)
+        }
+        h.finish()
+    }
 }

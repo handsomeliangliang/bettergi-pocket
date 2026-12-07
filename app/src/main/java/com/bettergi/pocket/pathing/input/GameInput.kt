@@ -99,11 +99,11 @@ class GameInput(
      * 按视角差角滑动。像素超出视角区时截断，剩余角度由下一帧重新计算。
      * 使用持续拖动：TB322FC 上重新按下后的小幅独立滑动会被游戏忽略，持续触点可正常微调。
      */
-    fun rotateByDiff(diffDegrees: Float): InputResult {
+    fun rotateByDiff(diffDegrees: Float, gainMultiplier: Double = 1.0): InputResult {
         val gain = layout.cameraGain ?: return InputResult.NotCalibrated("视角灵敏度")
         val scale = mapScale() ?: return InputResult.NotCalibrated("参考画布")
         // 增益在参考分辨率下标定，换成当前分辨率的像素/度后再计算并取整。
-        val roundedPixels = CameraControl.swipePixels(diffDegrees, gain * scale)
+        val roundedPixels = CameraControl.swipePixels(diffDegrees, gain * scale * gainMultiplier)
         // 小屏缩放后 2～3 度的误差可能舍入成 0，闭环永远进不了 2 度容差。
         // 非零差角至少移动一个原生像素，保留方向；零差角仍不发送手势。
         val pixels = if (roundedPixels == 0 && diffDegrees != 0f) {

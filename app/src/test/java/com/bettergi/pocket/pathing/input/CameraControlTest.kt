@@ -251,6 +251,25 @@ class CameraControlTest {
         assertEquals(null, CameraControl.Q_PC_DEGREES_PER_PIXEL)
     }
 
+    @Test
+    fun `gain multiplier scales camera rotation steps without changing default behavior`() {
+        val points = ArrayList<Pair<Int, Int>>()
+        val client = object : TouchClient by idleClient() {
+            override fun dragBegin(x: Int, y: Int): Boolean { points += x to y; return true }
+            override fun dragStep(x: Int, y: Int, durationMs: Long): Boolean { points += x to y; return true }
+        }
+        val layout = PathingLayout(
+            referenceSize = IntSize(1000, 1000),
+            miniMap = null,
+            viewArea = ViewAreaLayout(IntRect(250, 250, 500, 500)),
+            cameraGain = 0.3,
+        )
+        val input = GameInput(layout, 1000, 1000, client)
+        assertTrue(input.rotateByDiff(-10f).succeeded)
+        assertTrue(input.rotateByDiff(-10f, gainMultiplier = 3.0).succeeded)
+        assertEquals(listOf(500 to 500, 506 to 500, 524 to 500), points)
+    }
+
     private fun recordingClient(calls: MutableList<String>): TouchClient = object : TouchClient by idleClient() {
         override fun padHold(x: Int, y: Int): Boolean {
             calls += "pad $x,$y"

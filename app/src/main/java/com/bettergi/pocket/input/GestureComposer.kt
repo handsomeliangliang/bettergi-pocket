@@ -46,6 +46,7 @@ class GestureComposer internal constructor(
         var segmentMs: Long = HOLD_SLICE_MS
         var stroke: GestureDescription.StrokeDescription? = null
         var lift: Boolean = false
+        var liftDispatched: Boolean = false
     }
 
     private val fingers = LinkedHashMap<String, Finger>()
@@ -84,8 +85,8 @@ class GestureComposer internal constructor(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || x < 0 || y < 0) return@runSync false
         val fx = x.toFloat()
         val fy = y.toFloat()
-        // 已提交抬起的旧笔画仍保留到回调；同号新触点必须等它完成后重新按下。
-        val existing = fingers[id]?.takeUnless { it.lift }
+        // 仅当旧抬手笔画已提交给系统等待回调时，才让同号新触点覆盖等待；未提交的抬手仍处于按住状态，必须复用以免漏抬。
+        val existing = fingers[id]?.takeUnless { it.liftDispatched }
         if (existing != null && !existing.lift && existing.stroke != null && existing.x == fx && existing.y == fy) {
             // 已经按在这里。再派发只会在系统队列末尾多排一段，累积延迟。
             return@runSync true
@@ -95,6 +96,7 @@ class GestureComposer internal constructor(
         finger.y = fy
         finger.segmentMs = HOLD_SLICE_MS
         finger.lift = false
+        finger.liftDispatched = false
         externalRestarts = 0
         emit()
     }
@@ -148,11 +150,12 @@ class GestureComposer internal constructor(
     fun dragStep(x: Int, y: Int, durationMs: Long): Boolean = runSync {
         if (releasing || releaseFailed) return@runSync false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || x < 0 || y < 0) return@runSync false
-        val finger = fingers[DRAG_ID] ?: return@runSync false
+        val finger = fingers[DRAG_ID]?.takeUnless { it.liftDispatched } ?: return@runSync false
         finger.x = x.toFloat()
         finger.y = y.toFloat()
         finger.segmentMs = durationMs.coerceAtLeast(1L)
         finger.lift = false
+        finger.liftDispatched = false
         emit()
     }
 
@@ -269,6 +272,7 @@ class GestureComposer internal constructor(
         val instantEnd = instants.maxOfOrNull { freshStart + it.durationMs } ?: 0L
 
         val prepared = ArrayList<Pair<Finger, GestureDescription.StrokeDescription>>(fingers.size)
+        var extraFresh = 0
         // AOSP 用当前步骤中的下标生成 POINTER_DOWN：续接的旧触点必须排在新触点之前。
         // 同号触点在旧抬手回调前重新按下时，LinkedHashMap 的位置不会改变，不能直接沿用插入顺序。
         for (finger in fingers.values.sortedBy { if (it.stroke == null) 1 else 0 }) {
@@ -280,12 +284,22 @@ class GestureComposer internal constructor(
                 // 按住的触点陪瞬时笔画一起结束，下一次派发才能紧接着排上
                 maxOf(finger.segmentMs, instantEnd - start, 1L)
             }
-            prepared += finger to continueOrNew(finger.stroke, path, start, duration, willContinue = !finger.lift)
+            val (stroke, fallbackFresh) = continueOrNew(
+                finger.stroke,
+                path,
+                start,
+                freshStart,
+                duration,
+                willContinue = !finger.lift,
+            )
+            if (fallbackFresh) extraFresh++
+            prepared += finger to stroke
         }
         val total = prepared.size + instants.size
         if (total == 0) return true
         if (total > GestureDescription.getMaxStrokeCount()) {
-            if (releasing) finishRelease(false)
+            fingers.values.removeAll { it.stroke == null }
+            if (releasing || releaseFailed) finishRelease(false)
             return false
         }
         val builder = GestureDescription.Builder()
@@ -312,16 +326,19 @@ class GestureComposer internal constructor(
         )
         if (!accepted) {
             dispatching = false
-            // 拒绝提交时旧笔画仍可能按住，保留记录供再次释放，不能直接清空。
-            if (releasing) finishRelease(false)
+            // 拒绝提交时旧笔画仍可能按住，保留已派发的记录供再次释放；未成功按下的新触点必须移除。
+            fingers.values.removeAll { it.stroke == null }
+            if (fingers.isEmpty()) handler.removeCallbacks(renew)
+            if (releasing || releaseFailed) finishRelease(false)
             return false
         }
-        freshPointersInStream += freshCount
+        freshPointersInStream += freshCount + extraFresh
         prepared.forEach { (finger, stroke) ->
             // 抬手也要等 onCompleted 才移除，否则取消和等待都会误判为空闲。
             finger.stroke = stroke
             finger.endX = finger.x
             finger.endY = finger.y
+            finger.liftDispatched = finger.lift
             finger.segmentMs = if (finger.lift) LIFT_MS else HOLD_SLICE_MS
         }
         scheduleRenew()
@@ -333,6 +350,7 @@ class GestureComposer internal constructor(
      * 达到预算时先合法抬起所有旧触点，再在完成回调中恢复仍需要的操作；不取消或另开线程。
      */
     private fun restartPointerStream(instants: List<Instant>): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         if (instants.isNotEmpty()) pendingInstants.addFirst(instants)
         val builder = GestureDescription.Builder()
         try {
@@ -344,6 +362,7 @@ class GestureComposer internal constructor(
             Log.w("BetterGI.Gesture", "重新分配触点前无法确认旧笔画释放", error)
             pendingInstants.clear()
             pendingHoldChange = false
+            fingers.values.removeAll { it.stroke == null }
             releaseUncertain = true
             finishRelease(false)
             return false
@@ -356,7 +375,10 @@ class GestureComposer internal constructor(
                     if (gen != generation) return@post
                     dispatching = false
                     freshPointersInStream = 0
-                    fingers.values.forEach { it.stroke = null }
+                    fingers.values.forEach {
+                        it.stroke = null
+                        it.liftDispatched = false
+                    }
                     fingers.values.removeAll { it.lift }
                     if (releasing || releaseFailed) {
                         fingers.clear()
@@ -374,11 +396,25 @@ class GestureComposer internal constructor(
                 handler.post {
                     if (gen != generation) return@post
                     dispatching = false
+                    freshPointersInStream = 0
                     pendingInstants.clear()
                     pendingHoldChange = false
-                    handler.removeCallbacks(renew)
-                    releaseUncertain = true
-                    finishRelease(false)
+                    if (releasing || releaseFailed) {
+                        handler.removeCallbacks(renew)
+                        releaseUncertain = true
+                        finishRelease(false)
+                        return@post
+                    }
+                    fingers.values.removeAll { it.lift }
+                    fingers.values.forEach {
+                        it.stroke = null
+                        it.liftDispatched = false
+                    }
+                    if (fingers.isEmpty()) {
+                        handler.removeCallbacks(renew)
+                        return@post
+                    }
+                    onExternalCancelRestartLocked()
                 }
             }
         }, handler)
@@ -386,7 +422,9 @@ class GestureComposer internal constructor(
             dispatching = false
             pendingInstants.clear()
             pendingHoldChange = false
-            finishRelease(false)
+            fingers.values.removeAll { it.stroke == null }
+            if (fingers.isEmpty()) handler.removeCallbacks(renew)
+            if (releasing || releaseFailed) finishRelease(false)
         }
         return accepted
     }
@@ -419,16 +457,28 @@ class GestureComposer internal constructor(
         dispatching = false
         pendingInstants.clear()
         pendingHoldChange = false
-        if (releasing || releaseFailed || fingers.values.any { it.lift }) {
+        if (releasing || releaseFailed) {
             // 清理被取消不能重建按住，也不能把取消回调当作抬手完成。
             handler.removeCallbacks(renew)
             releaseUncertain = true
             finishRelease(false)
             return
         }
+        // 非清理阶段正常单指抬起时遭遇外部取消：要抬的指头本就期望松开，不触发永久锁死。
+        fingers.values.removeAll { it.lift }
+        fingers.values.forEach {
+            it.stroke = null
+            it.liftDispatched = false
+        }
+        if (fingers.isEmpty()) {
+            handler.removeCallbacks(renew)
+            return
+        }
+        onExternalCancelRestartLocked()
+    }
+
+    private fun onExternalCancelRestartLocked() {
         Log.w("BetterGI.Gesture", "手势被取消，重建持续触点 count=${fingers.size}")
-        fingers.values.forEach { it.stroke = null }
-        if (fingers.isEmpty()) return
         externalRestarts += 1
         if (externalRestarts > MAX_EXTERNAL_RESTARTS) {
             fingers.clear()
@@ -452,18 +502,22 @@ class GestureComposer internal constructor(
         previous: GestureDescription.StrokeDescription?,
         path: Path,
         startMs: Long,
+        fallbackStartMs: Long,
         duration: Long,
         willContinue: Boolean,
-    ): GestureDescription.StrokeDescription {
-        if (previous == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return GestureDescription.StrokeDescription(path, startMs, duration, willContinue)
+    ): Pair<GestureDescription.StrokeDescription, Boolean> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return GestureDescription.StrokeDescription(path, startMs, duration) to false
+        }
+        if (previous == null) {
+            return GestureDescription.StrokeDescription(path, startMs, duration, willContinue) to false
         }
         return try {
-            previous.continueStroke(path, 0, duration, willContinue)
+            previous.continueStroke(path, 0, duration, willContinue) to false
         } catch (e: IllegalStateException) {
             // 清理中的笔画不能续接时不能退化为新点按，否则会在原落点又点一次。
             if (releasing || releaseFailed) throw e
-            GestureDescription.StrokeDescription(path, startMs, duration, willContinue)
+            GestureDescription.StrokeDescription(path, fallbackStartMs, duration, willContinue) to true
         }
     }
 

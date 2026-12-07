@@ -18,15 +18,17 @@ class CameraRotateTask(
     private val locator: MiniMapLocator,
     private val log: (String) -> Unit,
 ) {
+    /** 根据连续转向实测响应自动放大步进倍率，适配高分辨率/低灵敏度机型，避免慢转导致走弧线。 */
+    private var adaptiveGainScale = 1.0
+    private var lastTargetOrientation: Int? = null
+    private var lastDiff: Float? = null
+
     /** @return 滑动前的差角。差角为 0 时不滑动。 */
     fun rotateToApproach(targetOrientation: Int, miniMap: Mat): Float {
         val diff = CameraControl.angleDiff(CameraOrientation.computeMiniMap(miniMap), targetOrientation.toFloat())
+        updateAdaptiveGain(targetOrientation, diff)
         if (diff == 0f) return 0f
-        val result = input.rotateByDiff(diff)
-        if (result is InputResult.NotCalibrated) {
-            throw HandledException("${result.what}未标定，无法转动视角")
-        }
-        if (!result.succeeded) throw HandledException("视角手势派发失败，停止当前任务")
+        dispatchRotation(diff)
         return diff
     }
 
@@ -38,7 +40,13 @@ class CameraRotateTask(
                 try {
                     val miniMap = locator.extract(frame.bgr) ?: return false
                     try {
-                        if (abs(rotateToApproach(targetOrientation, miniMap)) < maxDiff) return true
+                        val diff = CameraControl.angleDiff(
+                            CameraOrientation.computeMiniMap(miniMap),
+                            targetOrientation.toFloat(),
+                        )
+                        updateAdaptiveGain(targetOrientation, diff)
+                        if (abs(diff) < maxDiff) return true
+                        dispatchRotation(diff)
                     } finally {
                         miniMap.release()
                     }
@@ -58,5 +66,31 @@ class CameraRotateTask(
         } finally {
             input.releaseView()
         }
+    }
+
+    private fun dispatchRotation(diff: Float) {
+        val result = input.rotateByDiff(diff, adaptiveGainScale)
+        if (result is InputResult.NotCalibrated) {
+            throw HandledException("${result.what}未标定，无法转动视角")
+        }
+        if (!result.succeeded) throw HandledException("视角手势派发失败，停止当前任务")
+    }
+
+    private fun updateAdaptiveGain(targetOrientation: Int, diff: Float) {
+        val prevDiff = lastDiff
+        if (lastTargetOrientation == targetOrientation && prevDiff != null && prevDiff != 0f) {
+            val sameSign = (prevDiff > 0f && diff > 0f) || (prevDiff < 0f && diff < 0f)
+            if (!sameSign && abs(diff) > 3f) {
+                adaptiveGainScale = (adaptiveGainScale * 0.5).coerceAtLeast(1.0)
+            } else if (sameSign && abs(prevDiff) >= 8f && abs(diff) > abs(prevDiff) * 0.75f) {
+                adaptiveGainScale = (adaptiveGainScale * 1.5).coerceAtMost(MAX_ADAPTIVE_GAIN)
+            }
+        }
+        lastTargetOrientation = targetOrientation
+        lastDiff = diff
+    }
+
+    private companion object {
+        const val MAX_ADAPTIVE_GAIN = 6.0
     }
 }
